@@ -66,6 +66,70 @@ def _independent_metadata(url):
  price=val(og.get('product:price:amount') or og.get('og:price:amount') or og.get('price:amount')); currency=val(og.get('product:price:currency') or og.get('og:price:currency') or og.get('price:currency'))
  return dict(name=val(d.get('title')),price=(currency+' '+price).strip() if price else '',image=val(im.get('url')) if isinstance(im,dict) else val(im))
 
+# Direct requests are restricted to explicitly trusted storefront hosts.
+# Do not follow redirects to arbitrary destinations.
+import re
+from decimal import Decimal
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+ def redirect_request(self, req, fp, code, msg, headers, newurl):
+  return None
+
+_SHOPIFY_HOSTS={'nosauce.store','www.nosauce.store'}
+def _shop_json(host,path):
+ if host not in _SHOPIFY_HOSTS:raise ValueError('Unsupported storefront')
+ req=urllib.request.Request('https://'+host+path,headers={'User-Agent':'FamilyWishlist/1.0','Accept':'application/json'})
+ with urllib.request.build_opener(_NoRedirect()).open(req,timeout=5) as response:
+  raw=response.read(2000001)
+ if len(raw)>2000000:raise ValueError('Response too large')
+ return json.loads(raw)
+
+def _shopify_metadata(url):
+ p=urllib.parse.urlparse(url)
+ if p.hostname not in _SHOPIFY_HOSTS or p.port not in (None,443):raise ValueError('Unsupported storefront')
+ match=re.fullmatch(r'/products/([A-Za-z0-9_-]+)/?',p.path)
+ if not match:raise ValueError('Not a product link')
+ # Use the canonical HTTPS hostname, and only retain the requested variant.
+ host='nosauce.store'
+ d=_shop_json(host,'/products/'+match.group(1)+'.js')
+ requested=urllib.parse.parse_qs(p.query).get('variant',[''])[0]
+ variants=d.get('variants') or []
+ v=next((item for item in variants if str(item.get('id'))==requested),None) if requested else None
+ if requested and v is None:raise ValueError('Variant unavailable')
+ if not requested and variants:
+  v=next((item for item in variants if item.get('available')),variants[0])
+ v=v or {}
+ name=str(d.get('title') or '')[:3000]
+ image=v.get('featured_image') or d.get('featured_image') or ''
+ if isinstance(image,dict):image=image.get('src') or image.get('url') or ''
+ image=urllib.parse.urljoin('https://'+host+'/',image) if isinstance(image,str) and image else ''
+ if urllib.parse.urlparse(image).scheme not in ('http','https'):image=''
+ price=''
+ try:
+  currency=_shop_json(host,'/cart.js').get('currency','')
+  amount=v.get('price',d.get('price'))
+  if re.fullmatch('[A-Z]{3}',currency) and isinstance(amount,int) and amount>=0:
+   price=currency+' '+format(Decimal(amount)/100,'.2f')
+ except Exception as exc:
+  app.logger.warning('Shopify currency lookup error=%s status=%s',type(exc).__name__,getattr(exc,'code','unknown'))
+ return dict(name=name,price=price,image=image)
+
+def _cache_read(url):
+ try:
+  with psycopg.connect(db,connect_timeout=3) as c:
+   c.execute("CREATE TABLE IF NOT EXISTS product_preview_cache (url TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())")
+   row=c.execute("SELECT data FROM product_preview_cache WHERE url=%s AND updated_at > now() - interval '1 hour'",(url,)).fetchone()
+   return json.loads(row[0]) if row else None
+ except Exception as exc:
+  app.logger.warning('Preview cache read error=%s',type(exc).__name__)
+  return None
+
+def _cache_write(url,result):
+ try:
+  with psycopg.connect(db,connect_timeout=3) as c:
+   c.execute("INSERT INTO product_preview_cache(url,data) VALUES (%s,%s) ON CONFLICT(url) DO UPDATE SET data=EXCLUDED.data,updated_at=now()",(url,json.dumps(result)))
+ except Exception as exc:
+  app.logger.warning('Preview cache write error=%s',type(exc).__name__)
+
 @app.post('/api/preview')
 def preview():
  body=request.get_json(silent=True) or {}
@@ -80,14 +144,18 @@ def preview():
   if hit and time.monotonic()-hit[0]<3600:
    _preview_cache.move_to_end(url)
    return jsonify(hit[1])
- for provider in ('independent','microlink'):
+ cached=_cache_read(url)
+ if cached:return jsonify(cached)
+ providers=('shopify','microlink','independent') if p.hostname in _SHOPIFY_HOSTS else ('microlink','independent')
+ for provider in providers:
   try:
-   result=_independent_metadata(url) if provider=='independent' else _metadata(url,True)
+   result=_shopify_metadata(url) if provider=='shopify' else (_independent_metadata(url) if provider=='independent' else _metadata(url,True))
    if not result['name'] and not result['image']:raise ValueError('Empty metadata')
    with _preview_lock:
     _preview_cache[url]=(time.monotonic(),result)
     _preview_cache.move_to_end(url)
     while len(_preview_cache)>256:_preview_cache.popitem(last=False)
+   _cache_write(url,result)
    return jsonify(result)
   except Exception as exc:
    app.logger.warning('Product preview provider=%s error=%s status=%s',provider,type(exc).__name__,getattr(exc,'code','unknown'))
