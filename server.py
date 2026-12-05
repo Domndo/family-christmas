@@ -36,15 +36,51 @@ def wishes():
 def remove(id):
  with psycopg.connect(db) as c:c.execute('DELETE FROM wishes WHERE id=%s',(id,))
  return jsonify(ok=True)
+import time, threading
+from collections import OrderedDict
+_preview_cache=OrderedDict()
+_preview_lock=threading.Lock()
+
+def _metadata(url, custom):
+ params={'url':url}
+ if custom:
+  params.update({'data.price.selector':'meta[property="product:price:amount"], meta[itemprop="price"]','data.price.attr':'content','data.currency.selector':'meta[property="product:price:currency"], meta[itemprop="priceCurrency"]','data.currency.attr':'content'})
+ key=os.environ.get('MICROLINK_API_KEY','')
+ req=urllib.request.Request('https://api.microlink.io/?'+urllib.parse.urlencode(params),headers={'x-api-key':key} if key else {})
+ with urllib.request.urlopen(req,timeout=9) as response: payload=json.load(response)
+ if payload.get('status')!='success':raise ValueError('Provider unsuccessful')
+ d=payload['data']
+ def value(v):
+  if isinstance(v,dict):v=v.get('value','')
+  return str(v or '')[:3000]
+ price=value(d.get('price'));currency=value(d.get('currency'));im=d.get('image') or {}
+ return dict(name=value(d.get('title')),price=(currency+' '+price).strip() if price else '',image=value(im.get('url')) if isinstance(im,dict) else '')
+
 @app.post('/api/preview')
 def preview():
- # Use a hosted metadata provider rather than fetching arbitrary URLs on this server.
- key=os.environ.get('MICROLINK_API_KEY',''); url=request.get_json().get('url',''); p=urllib.parse.urlparse(url)
- if p.scheme not in ('http','https') or not p.hostname or p.username:return ('Invalid URL',400)
+ body=request.get_json(silent=True) or {}
+ url=body.get('url','') if isinstance(body,dict) else ''
+ if not isinstance(url,str) or len(url)>3000:return ('Invalid URL',400)
  try:
-  endpoint='https://api.microlink.io/?'+urllib.parse.urlencode({'url':url,'data.price.selector':'meta[property="product:price:amount"], meta[itemprop="price"]','data.price.attr':'content','data.currency.selector':'meta[property="product:price:currency"], meta[itemprop="priceCurrency"]','data.currency.attr':'content'})
-  req=urllib.request.Request(endpoint,headers={'x-api-key':key} if key else {})
-  with urllib.request.urlopen(req,timeout=15) as r:d=json.load(r)['data']
-  price=d.get('price') or ''; currency=d.get('currency') or ''; price=price.get('value','') if isinstance(price,dict) else price; currency=currency.get('value','') if isinstance(currency,dict) else currency; im=d.get('image') or {};return jsonify(name=d.get('title') or '',price=(str(currency)+' '+str(price)).strip() if price else '',image=im.get('url','') if isinstance(im,dict) else '')
- except Exception:return ('Preview unavailable',502)
+  p=urllib.parse.urlparse(url)
+  if p.scheme not in ('http','https') or not p.hostname or p.username or p.password:return ('Invalid URL',400)
+ except ValueError:return ('Invalid URL',400)
+ with _preview_lock:
+  hit=_preview_cache.get(url)
+  if hit and time.monotonic()-hit[0]<3600:
+   _preview_cache.move_to_end(url)
+   return jsonify(hit[1])
+ for custom in (True,False):
+  try:
+   result=_metadata(url,custom)
+   if not result['name'] and not result['image']:raise ValueError('Empty metadata')
+   with _preview_lock:
+    _preview_cache[url]=(time.monotonic(),result)
+    _preview_cache.move_to_end(url)
+    while len(_preview_cache)>256:_preview_cache.popitem(last=False)
+   return jsonify(result)
+  except Exception as exc:
+   app.logger.warning('Product preview custom=%s error=%s status=%s',custom,type(exc).__name__,getattr(exc,'code','unknown'))
+ return ('Preview unavailable',502)
+
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.environ.get('PORT','8000')))
