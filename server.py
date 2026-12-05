@@ -56,6 +56,16 @@ def _metadata(url, custom):
  price=value(d.get('price'));currency=value(d.get('currency'));im=d.get('image') or {}
  return dict(name=value(d.get('title')),price=(currency+' '+price).strip() if price else '',image=value(im.get('url')) if isinstance(im,dict) else '')
 
+def _independent_metadata(url):
+ endpoint='https://api.linkmetadata.com/v1/metadata?'+urllib.parse.urlencode({'url':url})
+ req=urllib.request.Request(endpoint,headers={'Accept':'application/json'})
+ with urllib.request.urlopen(req,timeout=10) as response:d=json.load(response)
+ if any(tag in ('adult','security_threat') for tag in (d.get('safety_tags') or [])):raise ValueError('Unsafe preview')
+ def val(v):return str(v or '')[:3000] if isinstance(v,(str,int,float)) else ''
+ og=d.get('og') or {}; im=d.get('image') or {}
+ price=val(og.get('product:price:amount') or og.get('og:price:amount') or og.get('price:amount')); currency=val(og.get('product:price:currency') or og.get('og:price:currency') or og.get('price:currency'))
+ return dict(name=val(d.get('title')),price=(currency+' '+price).strip() if price else '',image=val(im.get('url')) if isinstance(im,dict) else val(im))
+
 @app.post('/api/preview')
 def preview():
  body=request.get_json(silent=True) or {}
@@ -70,9 +80,9 @@ def preview():
   if hit and time.monotonic()-hit[0]<3600:
    _preview_cache.move_to_end(url)
    return jsonify(hit[1])
- for custom in (True,False):
+ for provider in ('independent','microlink'):
   try:
-   result=_metadata(url,custom)
+   result=_independent_metadata(url) if provider=='independent' else _metadata(url,True)
    if not result['name'] and not result['image']:raise ValueError('Empty metadata')
    with _preview_lock:
     _preview_cache[url]=(time.monotonic(),result)
@@ -80,7 +90,7 @@ def preview():
     while len(_preview_cache)>256:_preview_cache.popitem(last=False)
    return jsonify(result)
   except Exception as exc:
-   app.logger.warning('Product preview custom=%s error=%s status=%s',custom,type(exc).__name__,getattr(exc,'code','unknown'))
+   app.logger.warning('Product preview provider=%s error=%s status=%s',provider,type(exc).__name__,getattr(exc,'code','unknown'))
  return ('Preview unavailable',502)
 
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.environ.get('PORT','8000')))
