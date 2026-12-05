@@ -130,6 +130,105 @@ def _cache_write(url,result):
  except Exception as exc:
   app.logger.warning('Preview cache write error=%s',type(exc).__name__)
 
+# Generic product extraction, with DNS pinning and public-only HTTPS/HTTP.
+import http.client, ssl
+from html.parser import HTMLParser
+
+def _public_html(url):
+ deadline=time.monotonic()+7
+ for _ in range(4):
+  p=urllib.parse.urlsplit(url)
+  if p.scheme not in ('https','http') or not p.hostname or p.username or p.password or p.port not in (None,80 if p.scheme=='http' else 443):raise ValueError('Unsafe URL')
+  host=p.hostname.encode('idna').decode('ascii')
+  port=443 if p.scheme=='https' else 80
+  addresses=socket.getaddrinfo(host,port,type=socket.SOCK_STREAM)
+  ips=[ipaddress.ip_address(a[4][0]) for a in addresses]
+  if not ips or any(not ip.is_global or ip.is_multicast or ip.is_reserved or getattr(ip,'ipv4_mapped',None) for ip in ips):raise ValueError('Non-public address')
+  remaining=deadline-time.monotonic()
+  if remaining<=0:raise TimeoutError('Preview deadline')
+  # Connect only to the validated numeric IP; TLS still verifies the original hostname.
+  conn=http.client.HTTPSConnection(host,port,timeout=remaining,context=ssl.create_default_context()) if p.scheme=='https' else http.client.HTTPConnection(host,port,timeout=remaining)
+  def pinned(address,timeout=None,source_address=None):
+   return socket.create_connection((str(ips[0]),port),timeout,source_address)
+  conn._create_connection=pinned
+  try:
+   path=p.path or '/'
+   if p.query:path+='?'+p.query
+   conn.request('GET',path,headers={'User-Agent':'FamilyWishlist/1.0','Accept':'text/html,application/xhtml+xml','Accept-Encoding':'identity'})
+   resp=conn.getresponse()
+   if resp.status in (301,302,303,307,308):
+    location=resp.getheader('Location')
+    if not location:raise ValueError('Missing redirect')
+    url=urllib.parse.urljoin(url,location)
+    continue
+   if resp.status!=200:raise ValueError('Retailer HTTP '+str(resp.status))
+   if 'html' not in (resp.getheader('Content-Type') or '').lower():raise ValueError('Not HTML')
+   chunks=[]; size=0
+   while size<1500000:
+    remaining=deadline-time.monotonic()
+    if remaining<=0:raise TimeoutError('Preview deadline')
+    if conn.sock:conn.sock.settimeout(remaining)
+    chunk=resp.read1(min(65536,1500000-size))
+    if not chunk:break
+    chunks.append(chunk);size+=len(chunk)
+   return url,b''.join(chunks).decode('utf-8','replace')
+  finally:conn.close()
+ raise ValueError('Too many redirects')
+
+class _ProductParser(HTMLParser):
+ def __init__(self):
+  super().__init__();self.meta={};self.scripts=[];self.script=None;self.title='';self.in_title=False
+ def handle_starttag(self,tag,attrs):
+  a=dict(attrs)
+  if tag=='meta':
+   key=a.get('property') or a.get('name') or a.get('itemprop')
+   if key and a.get('content'):self.meta.setdefault(key.lower(),a['content'])
+  if tag=='script' and (a.get('type') or '').lower()=='application/ld+json':self.script=[]
+  if tag=='title':self.in_title=True
+ def handle_data(self,data):
+  if self.script is not None:self.script.append(data)
+  if self.in_title:self.title+=data
+ def handle_endtag(self,tag):
+  if tag=='script' and self.script is not None:self.scripts.append(''.join(self.script));self.script=None
+  if tag=='title':self.in_title=False
+
+def _products(x):
+ if isinstance(x,list):
+  for v in x:yield from _products(v)
+ elif isinstance(x,dict):
+  t=x.get('@type',[])
+  if isinstance(t,str):t=[t]
+  if any(v in ('Product','https://schema.org/Product','http://schema.org/Product') for v in t):yield x
+  for k in ('@graph','mainEntity','itemListElement','item'):
+   if k in x:yield from _products(x[k])
+
+def _plain(x):
+ return str(x).strip()[:3000] if isinstance(x,(str,int,float)) else ''
+
+def _direct_metadata(url):
+ final,html=_public_html(url)
+ parser=_ProductParser();parser.feed(html);m=parser.meta
+ products=[]
+ for raw in parser.scripts:
+  try:products.extend(_products(json.loads(raw)))
+  except (ValueError,TypeError,RecursionError):continue
+ product=products[0] if len(products)==1 else {}
+ name=_plain(product.get('name') or m.get('og:title') or m.get('twitter:title') or parser.title)
+ image=product.get('image') or m.get('og:image') or m.get('twitter:image') or ''
+ if isinstance(image,list):image=image[0] if image else ''
+ if isinstance(image,dict):image=image.get('url') or image.get('contentUrl') or ''
+ image=urllib.parse.urljoin(final,_plain(image)) if image else ''
+ if urllib.parse.urlsplit(image).scheme not in ('http','https'):image=''
+ offers=product.get('offers') or {}
+ if isinstance(offers,list):offers=offers[0] if len(offers)==1 else {}
+ if not isinstance(offers,dict):offers={}
+ amount=_plain(offers.get('price') if offers.get('price') is not None else (m.get('product:price:amount') or m.get('og:price:amount') or m.get('price')))
+ currency=_plain(offers.get('priceCurrency') or m.get('product:price:currency') or m.get('og:price:currency') or m.get('pricecurrency'))
+ price=currency+' '+amount if amount and re.fullmatch('[A-Z]{3}',currency) else ''
+ # Never treat a generic page title alone as a verified product preview.
+ if not product and not (m.get('og:type')=='product' or amount or (m.get('og:title') and image)):raise ValueError('No product metadata')
+ return dict(name=name,price=price,image=image)
+
 @app.post('/api/preview')
 def preview():
  body=request.get_json(silent=True) or {}
@@ -146,10 +245,10 @@ def preview():
    return jsonify(hit[1])
  cached=_cache_read(url)
  if cached:return jsonify(cached)
- providers=('shopify','microlink','independent') if p.hostname in _SHOPIFY_HOSTS else ('microlink','independent')
+ providers=('shopify','direct','microlink') if p.hostname in _SHOPIFY_HOSTS else ('direct','microlink')
  for provider in providers:
   try:
-   result=_shopify_metadata(url) if provider=='shopify' else (_independent_metadata(url) if provider=='independent' else _metadata(url,True))
+   result=_shopify_metadata(url) if provider=='shopify' else (_direct_metadata(url) if provider=='direct' else _metadata(url,True))
    if not result['name'] and not result['image']:raise ValueError('Empty metadata')
    with _preview_lock:
     _preview_cache[url]=(time.monotonic(),result)
