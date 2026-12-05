@@ -1,0 +1,50 @@
+import os,json,secrets,hmac,base64,ipaddress,socket,urllib.parse,urllib.request
+import psycopg
+from flask import Flask,request,jsonify,send_from_directory,Response,session,redirect,render_template_string
+app=Flask(__name__); password=os.environ.get('FAMILY_PASSWORD'); db=os.environ['DATABASE_URL']; people={'Mum','Shana','Dominic','Tatiana','Dad'}
+if not password: raise RuntimeError('Set FAMILY_PASSWORD before starting')
+with psycopg.connect(db) as c:c.execute('CREATE TABLE IF NOT EXISTS wishes(id TEXT PRIMARY KEY, data TEXT NOT NULL, seq BIGINT GENERATED ALWAYS AS IDENTITY)')
+app.secret_key=os.environ.get('SESSION_SECRET') or secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE='Lax')
+GATE="""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Family Christmas | Noël en famille</title><style>body{margin:0;background:#123b2c;color:#fff;font:17px system-ui;min-height:100vh;display:grid;place-items:center}main{text-align:center;width:min(85%,380px)}h1{font-family:Georgia;font-size:36px}input,button{box-sizing:border-box;width:100%;padding:15px;border-radius:8px;border:0;font:inherit;margin:8px 0}button{background:#efd49a;color:#173b2c;font-weight:bold}p{line-height:1.6}small{color:#efd49a}</style></head><body><main><div style="font-size:55px">🎄</div><h1>Family Christmas<br>Noël en famille</h1><p>Enter the family password<br>Entrez le mot de passe de la famille</p><form method="post" action="/unlock"><input type="password" name="password" placeholder="Password / Mot de passe" required autocomplete="current-password"><button>Enter / Entrer</button></form>{% if error %}<p role="alert">Incorrect password / Mot de passe incorrect</p>{% endif %}<small>Private family access · Accès privé à la famille</small></main></body></html>"""
+@app.before_request
+def auth():
+ if request.method in ('POST','DELETE') and request.headers.get('Sec-Fetch-Site')=='cross-site':return ('Forbidden',403)
+ if request.path=='/unlock':return
+ if not session.get('family'):
+  if request.path=='/':return render_template_string(GATE,error=False)
+  return ('Family access required',401)
+@app.after_request
+def private_cache(response):
+ response.headers['Cache-Control']='no-store'
+ return response
+@app.post('/unlock')
+def unlock():
+ if hmac.compare_digest(request.form.get('password','').encode(),password.encode()):
+  session.clear();session['family']=True;return redirect('/')
+ return render_template_string(GATE,error=True),401
+@app.get('/')
+def home():return send_from_directory(os.path.dirname(os.path.abspath(__file__)),'index.html')
+@app.route('/api/wishes',methods=['GET','POST'])
+def wishes():
+ with psycopg.connect(db) as c:
+  if request.method=='GET':return jsonify([json.loads(r[0]) for r in c.execute('SELECT data FROM wishes ORDER BY seq')])
+  x=request.get_json(); fields=['id','person','name','price','url','image']
+  if not isinstance(x,dict) or any(not isinstance(x.get(k),str) or len(x[k])>3000 for k in fields) or x['person'] not in people or not x['name'].strip():return ('Invalid gift',400)
+  c.execute('INSERT INTO wishes (id,data) VALUES (%s,%s) ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data',(x['id'],json.dumps({**{k:x[k] for k in fields},"priority":x.get("priority") is True})));return jsonify(ok=True)
+@app.delete('/api/wishes/<id>')
+def remove(id):
+ with psycopg.connect(db) as c:c.execute('DELETE FROM wishes WHERE id=%s',(id,))
+ return jsonify(ok=True)
+@app.post('/api/preview')
+def preview():
+ # Use a hosted metadata provider rather than fetching arbitrary URLs on this server.
+ key=os.environ.get('MICROLINK_API_KEY',''); url=request.get_json().get('url',''); p=urllib.parse.urlparse(url)
+ if p.scheme not in ('http','https') or not p.hostname or p.username:return ('Invalid URL',400)
+ try:
+  endpoint='https://api.microlink.io/?'+urllib.parse.urlencode({'url':url,'data.price.selector':'meta[property="product:price:amount"], meta[itemprop="price"]','data.price.attr':'content','data.currency.selector':'meta[property="product:price:currency"], meta[itemprop="priceCurrency"]','data.currency.attr':'content'})
+  req=urllib.request.Request(endpoint,headers={'x-api-key':key} if key else {})
+  with urllib.request.urlopen(req,timeout=15) as r:d=json.load(r)['data']
+  price=d.get('price') or ''; currency=d.get('currency') or ''; price=price.get('value','') if isinstance(price,dict) else price; currency=currency.get('value','') if isinstance(currency,dict) else currency; im=d.get('image') or {};return jsonify(name=d.get('title') or '',price=(str(currency)+' '+str(price)).strip() if price else '',image=im.get('url','') if isinstance(im,dict) else '')
+ except Exception:return ('Preview unavailable',502)
+if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.environ.get('PORT','8000')))
