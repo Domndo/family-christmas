@@ -31,7 +31,9 @@ def wishes():
   if request.method=='GET':return jsonify([json.loads(r[0]) for r in c.execute('SELECT data FROM wishes ORDER BY seq')])
   x=request.get_json(); fields=['id','person','name','price','url','image']
   if not isinstance(x,dict) or any(not isinstance(x.get(k),str) or len(x[k])>3000 for k in fields) or x['person'] not in people or not x['name'].strip():return ('Invalid gift',400)
-  c.execute('INSERT INTO wishes (id,data) VALUES (%s,%s) ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data',(x['id'],json.dumps({**{k:x[k] for k in fields},"priority":x.get("priority") is True})));return jsonify(ok=True)
+  size=x.get("size","")
+  if not isinstance(size,str) or len(size)>120:return ("Invalid size",400)
+  c.execute('INSERT INTO wishes (id,data) VALUES (%s,%s) ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data',(x['id'],json.dumps({**{k:x[k] for k in fields},"priority":x.get("priority") is True,"size":size.strip()})));return jsonify(ok=True)
 @app.delete('/api/wishes/<id>')
 def remove(id):
  with psycopg.connect(db) as c:c.execute('DELETE FROM wishes WHERE id=%s',(id,))
