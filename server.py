@@ -3,7 +3,9 @@ import psycopg
 from flask import Flask,request,jsonify,send_from_directory,Response,session,redirect,render_template_string
 app=Flask(__name__); password=os.environ.get('FAMILY_PASSWORD'); db=os.environ['DATABASE_URL']; people={'Mum','Shana','Dominic','Tatiana','Dad'}
 if not password: raise RuntimeError('Set FAMILY_PASSWORD before starting')
-with psycopg.connect(db) as c:c.execute('CREATE TABLE IF NOT EXISTS wishes(id TEXT PRIMARY KEY, data TEXT NOT NULL, seq BIGINT GENERATED ALWAYS AS IDENTITY)')
+with psycopg.connect(db) as c:
+ c.execute('CREATE TABLE IF NOT EXISTS wishes(id TEXT PRIMARY KEY, data TEXT NOT NULL, seq BIGINT GENERATED ALWAYS AS IDENTITY)')
+ c.execute('ALTER TABLE wishes ADD COLUMN IF NOT EXISTS bought BOOLEAN NOT NULL DEFAULT FALSE')
 app.secret_key=os.environ.get('SESSION_SECRET') or secrets.token_hex(32)
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE='Lax')
 GATE="""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Family Christmas | Noël en famille</title><style>body{margin:0;background:#123b2c;color:#fff;font:17px system-ui;min-height:100vh;display:grid;place-items:center}main{text-align:center;width:min(85%,380px)}h1{font-family:Georgia;font-size:36px}input,button{box-sizing:border-box;width:100%;padding:15px;border-radius:8px;border:0;font:inherit;margin:8px 0}button{background:#efd49a;color:#173b2c;font-weight:bold}p{line-height:1.6}small{color:#efd49a}</style></head><body><main><div style="font-size:55px">🎄</div><h1>Family Christmas<br>Noël en famille</h1><p>Enter the family password<br>Entrez le mot de passe de la famille</p><form method="post" action="/unlock"><input type="password" name="password" placeholder="Password / Mot de passe" required autocomplete="current-password"><button>Enter / Entrer</button></form>{% if error %}<p role="alert">Incorrect password / Mot de passe incorrect</p>{% endif %}<small>Private family access · Accès privé à la famille</small></main></body></html>"""
@@ -28,12 +30,21 @@ def home():return send_from_directory(os.path.dirname(os.path.abspath(__file__))
 @app.route('/api/wishes',methods=['GET','POST'])
 def wishes():
  with psycopg.connect(db) as c:
-  if request.method=='GET':return jsonify([json.loads(r[0]) for r in c.execute('SELECT data FROM wishes ORDER BY seq')])
+  if request.method=='GET':return jsonify([{**json.loads(r[0]),'bought':r[1]} for r in c.execute('SELECT data,bought FROM wishes ORDER BY seq')])
   x=request.get_json(); fields=['id','person','name','price','url','image']
   if not isinstance(x,dict) or any(not isinstance(x.get(k),str) or len(x[k])>3000 for k in fields) or x['person'] not in people or not x['name'].strip():return ('Invalid gift',400)
   size=x.get("size","")
   if not isinstance(size,str) or len(size)>120:return ("Invalid size",400)
   c.execute('INSERT INTO wishes (id,data) VALUES (%s,%s) ON CONFLICT (id) DO UPDATE SET data=EXCLUDED.data',(x['id'],json.dumps({**{k:x[k] for k in fields},"priority":x.get("priority") is True,"size":size.strip()})));return jsonify(ok=True)
+@app.post('/api/wishes/<id>/bought')
+def mark_bought(id):
+ x=request.get_json(silent=True)
+ if not isinstance(x,dict) or not isinstance(x.get('bought'),bool) or not isinstance(x.get('viewer'),str) or x['viewer'] not in people:
+  return ('Invalid purchase status',400)
+ with psycopg.connect(db) as c:
+  row=c.execute("UPDATE wishes SET bought=%s WHERE id=%s AND (data::jsonb->>'person')<>%s RETURNING id",(x['bought'],id,x['viewer'])).fetchone()
+  if not row:return ('Gift not found or own wishlist',404)
+ return jsonify(ok=True)
 @app.delete('/api/wishes/<id>')
 def remove(id):
  with psycopg.connect(db) as c:c.execute('DELETE FROM wishes WHERE id=%s',(id,))
